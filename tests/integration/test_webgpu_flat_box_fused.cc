@@ -266,6 +266,80 @@ int main() {
     }
   }
 
+  // PR #84: ray/result allocation capacity is shared by repeated
+  // dispatches on this backend, while active bind sizes follow ray count.
+  const auto capacity_initial = backend.flat_box_ray_result_buffer_stats();
+  if (capacity_initial.capacity_rays != rays.size() ||
+      capacity_initial.growths != 1u) {
+    std::cerr << "Fused buffers did not allocate initial capacity\\n";
+    return EXIT_FAILURE;
+  }
+  const auto small_raw = backend.flat_box_fused_candidates_batch(
+      scene, std::vector<Ray>(rays.begin(), rays.begin() + 14));
+  const auto capacity_small = backend.flat_box_ray_result_buffer_stats();
+  if (capacity_small.capacity_rays != rays.size() ||
+      capacity_small.growths != 1u || small_raw.size() != 14u) {
+    std::cerr << "Smaller batch unexpectedly reallocated buffers\\n";
+    return EXIT_FAILURE;
+  }
+  for (std::size_t i = 0; i < small_raw.size(); ++i) {
+    if (!equivalent(small_raw[i], raw[i])) {
+      std::cerr << "Shrunken dispatch used stale ray/result data\\n";
+      return EXIT_FAILURE;
+    }
+  }
+  // Regrow beyond capacity; compare raw WGSL output with CPU f64.
+  auto expanded_rays = rays;
+  expanded_rays.insert(expanded_rays.end(), rays.begin(),
+                       rays.begin() + 512);
+  const auto expanded = backend.flat_box_fused_candidates_batch(
+      scene, expanded_rays);
+  const auto capacity_expanded = backend.flat_box_ray_result_buffer_stats();
+  if (capacity_expanded.capacity_rays != expanded_rays.size() ||
+      capacity_expanded.growths != 2u ||
+      expanded.size() != expanded_rays.size()) {
+    std::cerr << "Larger fused batch did not expand capacity\\n";
+    return EXIT_FAILURE;
+  }
+  for (std::size_t i = 0; i < expanded.size(); ++i) {
+    if (!equivalent(expanded[i], g4wgpu::flat_box_next_boundary_mm(
+            scene, expanded_rays[i].position_mm,
+            expanded_rays[i].direction))) {
+      std::cerr << "Expanded fused batch differed from CPU f64\\n";
+      return EXIT_FAILURE;
+    }
+  }
+  const auto after_shrink = backend.flat_box_fused_candidates_batch(
+      scene, {rays.front()});
+  const auto capacity_after_shrink =
+      backend.flat_box_ray_result_buffer_stats();
+  if (after_shrink.size() != 1u ||
+      !equivalent(after_shrink.front(), raw.front()) ||
+      capacity_after_shrink.capacity_rays != expanded_rays.size() ||
+      capacity_after_shrink.growths != 2u ||
+      backend.flat_box_fused_pipeline_creations() != 1u) {
+    std::cerr << "Fused capacity reuse after expansion regressed\\n";
+    return EXIT_FAILURE;
+  }
+  // Backend isolation: no capacity/counters can be inherited by another.
+  {
+    g4wgpu::WebGpuBackend separate;
+    if (separate.flat_box_ray_result_buffer_stats().capacity_rays != 0u ||
+        separate.flat_box_ray_result_buffer_stats().growths != 0u) {
+      std::cerr << "Independent backend inherited buffer capacity\\n";
+      return EXIT_FAILURE;
+    }
+    const auto independent = separate.flat_box_fused_candidates_batch(
+        scene, {rays.front()});
+    if (independent.size() != 1u ||
+        !equivalent(independent.front(), raw.front()) ||
+        separate.flat_box_ray_result_buffer_stats().capacity_rays != 1u ||
+        separate.flat_box_ray_result_buffer_stats().growths != 1u) {
+      std::cerr << "Independent fused buffer allocation failed\\n";
+      return EXIT_FAILURE;
+    }
+  }
+
   // Test the previous multi-dispatch path is still usable and gives
   // equivalent results for the representative subset.
   std::vector<Ray> subset(rays.begin(), rays.begin() + 14);

@@ -31,6 +31,12 @@ struct FlatBoxSceneBufferStats {
   std::size_t uploads = 0;
 };
 
+// Per-backend experimental fused Box ray/result buffer capacity accounting.
+struct FlatBoxRayResultBufferStats {
+  std::size_t capacity_rays = 0;
+  std::size_t growths = 0;
+};
+
 class WebGpuBackend final : public ComputeBackend, public PhysicsBackend {
  public:
   WebGpuBackend();
@@ -65,6 +71,9 @@ class WebGpuBackend final : public ComputeBackend, public PhysicsBackend {
 
   [[nodiscard]] FlatBoxSceneBufferStats
   flat_box_scene_buffer_stats() const noexcept;
+
+  [[nodiscard]] FlatBoxRayResultBufferStats
+  flat_box_ray_result_buffer_stats() const noexcept;
 
   // Experimental standalone Box ray-entry kernel: the result is advisory
   // and is never promoted into Geant4 navigation without further validation.

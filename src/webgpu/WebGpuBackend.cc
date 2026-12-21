@@ -704,9 +704,11 @@ struct DispatchResources {
   WGPUShaderModule shader = nullptr;
   WGPUComputePipeline pipeline = nullptr;
   WGPUBuffer x_buffer = nullptr;
+  bool x_buffer_borrowed = false;
   WGPUBuffer geometry_buffer = nullptr;
   bool geometry_buffer_borrowed = false;
   WGPUBuffer y_buffer = nullptr;
+  bool y_buffer_borrowed = false;
   WGPUBuffer params_buffer = nullptr;
   WGPUBuffer readback_buffer = nullptr;
   WGPUBindGroupLayout layout = nullptr;
@@ -733,10 +735,10 @@ struct DispatchResources {
     if (params_buffer != nullptr) {
       wgpuBufferRelease(params_buffer);
     }
-    if (y_buffer != nullptr) {
+    if (y_buffer != nullptr && !y_buffer_borrowed) {
       wgpuBufferRelease(y_buffer);
     }
-    if (x_buffer != nullptr) {
+    if (x_buffer != nullptr && !x_buffer_borrowed) {
       wgpuBufferRelease(x_buffer);
     }
     if (geometry_buffer != nullptr && !geometry_buffer_borrowed) {
@@ -861,6 +863,17 @@ class WebGpuBackend::Impl {
   }
 
   void release() noexcept {
+    // Dispatch resources borrow these persistent buffers, so only the
+    // owning backend releases them.
+    if (flat_box_ray_buffer != nullptr) {
+      wgpuBufferRelease(flat_box_ray_buffer);
+      flat_box_ray_buffer = nullptr;
+    }
+    if (flat_box_result_buffer != nullptr) {
+      wgpuBufferRelease(flat_box_result_buffer);
+      flat_box_result_buffer = nullptr;
+    }
+    flat_box_buffer_capacity = 0u;
     // The cached scene buffer belongs to the backend, never to a dispatch.
     if (flat_box_scene_buffer != nullptr) {
       wgpuBufferRelease(flat_box_scene_buffer);
@@ -1456,9 +1469,37 @@ class WebGpuBackend::Impl {
     began = now();
 
     DispatchResources resources;
-    resources.x_buffer = create_buffer(
-        device, "g4wgpu_flat_box_rays", ray_bytes,
-        WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
+    // Capacity grows only when necessary. Buffers belong to this backend;
+    // the per-dispatch bind group uses the active byte length, not capacity.
+    // Creating both replacements before exchanging handles preserves a
+    // usable old cache if allocation fails halfway through.
+    if (rays.size() > flat_box_buffer_capacity) {
+      WGPUBuffer new_rays = create_buffer(
+          device, "g4wgpu_flat_box_rays", ray_bytes,
+          WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
+      if (new_rays == nullptr) {
+        throw std::runtime_error("failed to allocate fused Box ray buffer");
+      }
+      WGPUBuffer new_results = create_buffer(
+          device, "g4wgpu_flat_box_results", output_bytes,
+          WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc);
+      if (new_results == nullptr) {
+        wgpuBufferRelease(new_rays);
+        throw std::runtime_error("failed to allocate fused Box result buffer");
+      }
+      if (flat_box_ray_buffer != nullptr) {
+        wgpuBufferRelease(flat_box_ray_buffer);
+      }
+      if (flat_box_result_buffer != nullptr) {
+        wgpuBufferRelease(flat_box_result_buffer);
+      }
+      flat_box_ray_buffer = new_rays;
+      flat_box_result_buffer = new_results;
+      flat_box_buffer_capacity = rays.size();
+      ++flat_box_buffer_growths;
+    }
+    resources.x_buffer = flat_box_ray_buffer;
+    resources.x_buffer_borrowed = true;
     // Cache only the immutable shape descriptor buffer on this backend.
     // Ray/result buffers remain per-call until the next roadmap milestone.
     // Comparing actual staged descriptors avoids relying on caller identity
@@ -1487,9 +1528,8 @@ class WebGpuBackend::Impl {
     }
     resources.geometry_buffer = flat_box_scene_buffer;
     resources.geometry_buffer_borrowed = true;
-    resources.y_buffer = create_buffer(
-        device, "g4wgpu_flat_box_results", output_bytes,
-        WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc);
+    resources.y_buffer = flat_box_result_buffer;
+    resources.y_buffer_borrowed = true;
     resources.params_buffer = create_buffer(
         device, "g4wgpu_flat_box_params", sizeof(params),
         WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst);
@@ -1652,6 +1692,10 @@ class WebGpuBackend::Impl {
   std::vector<GpuFlatBox> flat_box_cached_shapes;
   std::size_t flat_box_scene_buffer_creations = 0u;
   std::size_t flat_box_scene_uploads = 0u;
+  WGPUBuffer flat_box_ray_buffer = nullptr;
+  WGPUBuffer flat_box_result_buffer = nullptr;
+  std::size_t flat_box_buffer_capacity = 0u;
+  std::size_t flat_box_buffer_growths = 0u;
 };
 
 WebGpuBackend::WebGpuBackend() : impl_(std::make_unique<Impl>()) {}
@@ -1710,6 +1754,11 @@ FlatBoxSceneBufferStats WebGpuBackend::flat_box_scene_buffer_stats()
     const noexcept {
   return {impl_->flat_box_scene_buffer_creations,
           impl_->flat_box_scene_uploads};
+}
+
+FlatBoxRayResultBufferStats WebGpuBackend::flat_box_ray_result_buffer_stats()
+    const noexcept {
+  return {impl_->flat_box_buffer_capacity, impl_->flat_box_buffer_growths};
 }
 
 std::vector<double> WebGpuBackend::box_distance_to_in_batch(
